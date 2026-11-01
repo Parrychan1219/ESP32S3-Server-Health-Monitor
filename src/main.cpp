@@ -36,6 +36,7 @@
 #define ENABLE_FAILOVER_API 1   // accept failover on/off reports from the iMac
 #define ENABLE_POWER_API    1   // accept the server's planned reboot/shutdown signal
 #define ENABLE_HOMEKIT      1   // two HomeKit contact sensors (needs HOMEKIT_SETUP_CODE in secrets.h)
+#define ENABLE_NETCONSOLE   1   // keep the server kernel's netconsole lines (UDP 6666), alert on panics
 
 #if ENABLE_OTA
   #include <ArduinoOTA.h>
@@ -551,6 +552,141 @@ void flushAlertQueue() {
   }
 }
 
+#if ENABLE_NETCONSOLE
+// ================================================================ netconsole (2026-11-01)
+// The server's kernel sends its console lines (level err and worse) to UDP 6666
+// (netconsole.service on the server). A hard freeze leaves nothing in the
+// server's journal, so the last lines are kept here: GET /netconsole shows them,
+// a panic / lockup / oops / I/O error line raises a Telegram alert, and
+// SERVER DOWN carries the lines of the last 15 minutes. Own task on core 0;
+// the buffer is guarded by a mutex, the alert hand-off by stateMux.
+#include <WiFiUdp.h>
+#define NC_PORT          6666
+#define NC_BUF_SIZE      4096
+#define NC_ALERT_GAP_MS  (10UL * 60UL * 1000UL)   // at most one kernel alert per 10 min
+
+static char     ncBuf[NC_BUF_SIZE];
+static size_t   ncLen = 0;
+static time_t   ncLastAt = 0;
+static uint32_t ncLines = 0;
+static SemaphoreHandle_t ncMutex = nullptr;
+static char     ncTrigger[200];
+static volatile bool ncPending = false;
+static uint32_t ncLastAlertMs = 0;
+static bool     ncAlertedOnce = false;
+static const char* const NC_KEYS[] = {
+  "Kernel panic", "LOCKUP", "soft lockup", "BUG:", "Oops", "I/O error", "PINGER-NC-TEST"
+};
+WiFiUDP ncUdp;
+
+static void ncAppend(const char* text, size_t n) {
+  while (n && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == 0)) n--;
+  if (!n) return;
+  if (n > NC_BUF_SIZE / 2) n = NC_BUF_SIZE / 2;
+  time_t now = nowEpoch();
+  struct tm tmv;
+  localtime_r(&now, &tmv);
+  char stamp[12];
+  snprintf(stamp, sizeof stamp, "%02d:%02d:%02d ", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+  size_t sl = strlen(stamp);
+  size_t need = sl + n + 1;
+  xSemaphoreTake(ncMutex, portMAX_DELAY);
+  if (ncLen + need > NC_BUF_SIZE) {               // drop the oldest whole lines
+    size_t drop = ncLen + need - NC_BUF_SIZE;
+    while (drop < ncLen && ncBuf[drop - 1] != '\n') drop++;
+    memmove(ncBuf, ncBuf + drop, ncLen - drop);
+    ncLen -= drop;
+  }
+  memcpy(ncBuf + ncLen, stamp, sl);
+  ncLen += sl;
+  for (size_t i = 0; i < n; i++) {
+    char c = text[i];
+    ncBuf[ncLen++] = (c == '\n' || (uint8_t)c >= 32) ? c : ' ';
+  }
+  ncBuf[ncLen++] = '\n';
+  ncLastAt = now;
+  ncLines++;
+  xSemaphoreGive(ncMutex);
+}
+
+// The newest whole lines, at most maxChars; empty if the newest line is older
+// than maxAgeSec (0 = any age) or nothing has arrived.
+String ncTail(size_t maxChars, uint32_t maxAgeSec) {
+  String out;
+  if (!ncMutex) return out;
+  xSemaphoreTake(ncMutex, portMAX_DELAY);
+  bool fresh = ncLen > 0 &&
+               (maxAgeSec == 0 || (nowEpoch() - ncLastAt) <= (time_t)maxAgeSec);
+  if (fresh) {
+    size_t start = ncLen > maxChars ? ncLen - maxChars : 0;
+    while (start > 0 && start < ncLen && ncBuf[start - 1] != '\n') start++;
+    out.reserve(ncLen - start + 1);
+    for (size_t i = start; i < ncLen; i++) out += ncBuf[i];
+  }
+  xSemaphoreGive(ncMutex);
+  return out;
+}
+
+void ncTask(void* param) {
+  static char pkt[1025];
+  for (;;) {
+    int size = ncUdp.parsePacket();
+    if (size > 0) {
+      if (ncUdp.remoteIP() != server_IP) {
+        ncUdp.flush();
+        continue;
+      }
+      int n = ncUdp.read(pkt, sizeof(pkt) - 1);
+      if (n < 0) n = 0;
+      pkt[n] = 0;
+      ncAppend(pkt, n);
+      for (const char* key : NC_KEYS) {
+        if (strstr(pkt, key)) {
+          portENTER_CRITICAL(&stateMux);
+          if (!ncPending) {
+            strlcpy(ncTrigger, pkt, sizeof(ncTrigger));
+            ncPending = true;
+          }
+          portEXIT_CRITICAL(&stateMux);
+          break;
+        }
+      }
+      continue;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+void startNetconsole() {
+  static bool started = false;
+  if (started) return;
+  started = true;
+  ncMutex = xSemaphoreCreateMutex();
+  ncUdp.begin(NC_PORT);
+  xTaskCreatePinnedToCore(ncTask, "ncTask", 4096, nullptr, 1, nullptr, 0);
+  Serial.println("[+] Netconsole receiver on UDP " + String(NC_PORT));
+}
+
+// loop(): send the kernel alert (TLS only from loop, like every other message).
+// A trigger inside the 10-min gap waits and goes out with the newer lines.
+void handleNetconPending() {
+  if (!ncPending) return;
+  if (ncAlertedOnce && millis() - ncLastAlertMs < NC_ALERT_GAP_MS) return;
+  char trig[sizeof(ncTrigger)];
+  portENTER_CRITICAL(&stateMux);
+  strlcpy(trig, ncTrigger, sizeof(trig));
+  ncPending = false;
+  portEXIT_CRITICAL(&stateMux);
+  ncAlertedOnce = true;
+  ncLastAlertMs = millis();
+  String t = String(trig);
+  t.trim();
+  String m = "SERVER KERNEL MESSAGE: mainhomeserver\n\n" + t +
+             "\n\nLast kernel lines (newest " + fmtTime(ncLastAt) + "):\n" + ncTail(1500, 0);
+  notify(m);
+}
+#endif  // ENABLE_NETCONSOLE
+
 // The text of each muted alert kind that can be repeated when a mute ends
 // while the thing is still down. Shared by the normal path and the mute's end.
 String serverDownMsg(int misses) {
@@ -558,6 +694,10 @@ String serverDownMsg(int misses) {
          m += String(misses) + " consecutive pings missed.\n";
          m += "First miss: " + fmtTime(serverDownAt) + "\n";
          m += "Confirmed:  " + fmtTime(nowEpoch());
+#if ENABLE_NETCONSOLE
+  String t = ncTail(800, 15 * 60);
+  if (t.length()) m += "\n\nLast kernel lines before it (newest " + fmtTime(ncLastAt) + "):\n" + t;
+#endif
   return m;
 }
 
@@ -1019,8 +1159,9 @@ String helpText() {
     "\n"
     "Alerts are sent on their own when a site or the server goes down\n"
     "or recovers, when the internet drops, after a power cut, when\n"
-    "the iMac takes over or hands back port 443, and when the server's\n"
-    "service-health-monitor stops or cannot send its own alerts.";
+    "the iMac takes over or hands back port 443, when the server's\n"
+    "service-health-monitor stops or cannot send its own alerts, and\n"
+    "when the server's kernel reports a panic, lockup or I/O error.";
 }
 
 void handleCommand(const String &cmd) {
@@ -1459,6 +1600,23 @@ void runCheckCycle() {
 WebServer web(80);
 #endif
 
+#if ENABLE_NETCONSOLE && (ENABLE_FAILOVER_API || ENABLE_POWER_API)
+// GET /netconsole: the kept kernel lines as text, LAN clients only (like /state.json).
+void handleNetconsole() {
+  web.sendHeader("Cache-Control", "no-store");
+  IPAddress from = web.client().remoteIP();
+  if (from[0] != 192 || from[1] != 168 || from[2] != 1) {
+    web.send(403, "text/plain", "forbidden\n");
+    return;
+  }
+  String body = "mainhomeserver netconsole (UDP 6666): " + String(ncLines) +
+                " lines since this board started, newest " +
+                (ncLastAt ? fmtTime(ncLastAt) : String("never")) + "\n\n";
+  body += ncTail(NC_BUF_SIZE, 0);
+  web.send(200, "text/plain; charset=utf-8", body);
+}
+#endif
+
 #if ENABLE_FAILOVER_API
 // The iMac (mhs-failover) posts here when it takes 192.168.1.254 -- the router's
 // 443 target -- and when it gives it back. Like OTA, this is served from its
@@ -1698,6 +1856,9 @@ void startWeb() {
 #endif
   web.on("/state", HTTP_GET, handleState);
   web.on("/state.json", HTTP_GET, handleStateJson);
+#if ENABLE_NETCONSOLE
+  web.on("/netconsole", HTTP_GET, handleNetconsole);
+#endif
   web.onNotFound([]() { web.send(404, "text/plain", "not found\n"); });
   web.begin();
   xTaskCreatePinnedToCore(webTask, "webTask", 6144, nullptr, 1, nullptr, 0);
@@ -1707,6 +1868,9 @@ void startWeb() {
 #endif
 #if ENABLE_POWER_API
                  ", /power"
+#endif
+#if ENABLE_NETCONSOLE
+                 ", /netconsole"
 #endif
                  ")");
 }
@@ -1953,6 +2117,9 @@ void setup() {
     syncTime(10000);
 
     startOTA();
+#if ENABLE_NETCONSOLE
+    startNetconsole();
+#endif
 #if ENABLE_FAILOVER_API || ENABLE_POWER_API
     startWeb();
 #endif
@@ -1990,6 +2157,10 @@ void loop() {
 #endif
 #if ENABLE_POWER_API
     handlePowerPending();
+#endif
+#if ENABLE_NETCONSOLE
+    startNetconsole();
+    handleNetconPending();
 #endif
     doBootReportIfPending();
     flushAlertQueue();

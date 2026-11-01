@@ -304,6 +304,19 @@ reads only integers and a spinlock-guarded buffer, never a `String` that
 
 The exact formats between this board and the wall dashboard ([Dashboard-as-a-Webapp](https://github.com/Parrychan1219/Dashboard-as-a-Webapp), private) are in [INTERFACE.md](INTERFACE.md).
 
+**Netconsole receiver (added 2026-11-01, `ENABLE_NETCONSOLE`).** The server's kernel
+sends its console lines (level err and worse) to UDP 6666 (`netconsole.service` on the
+server). A hard freeze leaves nothing in the server's journal, so the board keeps the
+last 4 KB of lines from `192.168.1.200` (other senders are dropped). `GET /netconsole`
+shows them as text (LAN clients only, else 403). A line that contains `Kernel panic`,
+`LOCKUP`, `soft lockup`, `BUG:`, `Oops` or `I/O error` sends **SERVER KERNEL MESSAGE**
+with the last lines, at most one per 10 min (a later trigger waits for the gap and then
+goes out). `PINGER-NC-TEST` triggers it for a test:
+`echo "<2>PINGER-NC-TEST" | sudo tee /dev/kmsg` on the server. **SERVER DOWN** also
+carries the kept lines when the newest one is at most 15 min old. The receiver runs in
+its own task on core 0; the buffer has a mutex and the alert hand-off uses `stateMux`, so
+the Telegram call stays in `loop()`. The kernel alert is not muted by a planned power signal.
+
 **`GET /state.json` (added 2026-10-16)** answers LAN clients only (`192.168.1.x`,
 else 403) with one JSON object and the headers `Access-Control-Allow-Origin: *`
 and `Cache-Control: no-store`: `v`, `uptime_s`, `now` (epoch, 0 if the clock is
