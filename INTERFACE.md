@@ -224,8 +224,17 @@ can be suppressed:
 | Monitor line `<KIND> since HH:MM: <what>`, state bad (not `SLOW`) | first word of `<what>`, trailing `:` removed (`moodle.sy19.org: HTTP 503` → `moodle.sy19.org`; `fwupd-refresh.service failed` → `fwupd-refresh.service`; container lines → the container name) |
 | `FAILED <unit>` | `<unit>` |
 | `<name> down from outside (ESP32)` | `<name>` (the `sites[].name` of part A) |
+| Red job (`jobs[]` with `state: "bad"`, added 2026-11-26) | `job:` + the job name with spaces → `-` (`job:Backup`, `job:Virus-scan`) |
 
-Hardware items, jobs, `No internet (ESP32)`, `ESP32 …`, `Docker not answering`, `monitor silent`,
+**Acknowledge (jobs only, 2026-11-26).** A red job can also be *acknowledged*: it is hidden exactly like a
+suppression, but only for the result it had when acknowledged. The daemon keeps a fingerprint
+`<text>|<last>|<run>` of that job (`run` = systemd exit time of the failed run, a new optional `jobs[]` field;
+present only on a failed run). On every tick an acknowledgement is dropped as soon as the job's fingerprint
+changes or the job is no longer red (a new failed run, a different problem, a good run, or `running`), so the
+next problem shows and chimes again. A job missing from `jobs[]` (source error) keeps its acknowledgement.
+The page shows `Ack` instead of `Suppress` on job rows, with *Acknowledge*, 15 min, 1 h, 8 h.
+
+Hardware items, yellow jobs, `No internet (ESP32)`, `ESP32 …`, `Docker not answering`, `monitor silent`,
 `Monitor N problems` and the power item have no key. One key covers every bad item with that key, so
 suppressing `moodle.sy19.org` hides both the monitor line and the ESP32 line. Keys match
 `^[A-Za-z0-9._@:+-]{1,120}$`; anything else has no key.
@@ -249,6 +258,9 @@ pages from posting cross-origin without a preflight, and no CORS headers are sen
 
 - `{"action": "suppress", "key": "<key>", "minutes": 15|60|480|null}` (`null` = until changed). The key must
   belong to a **current `bad` item** (else 409 `not a current red warning`). Setting an existing key replaces it.
+- `{"action": "acknowledge", "key": "job:<name>"}` — stores `{"key", "until": 0, "ts", "text", "ack": "<fingerprint>"}`
+  (409 `not a current red job` unless a red job has that key). Journal: `acknowledge <key> until its result changes`;
+  the automatic drop logs `acknowledgement cleared, job result changed`.
 - `{"action": "unsuppress", "key": "<key>"}` — removes the entry (404 if none).
 - 200 `{"ok": true, "suppressed": [<entries as in verdict.suppressed>]}`; 400 bad JSON/action/key/minutes;
   405 not POST; 413 too big. After a change the daemon writes `status.json`/`verdict.txt` within ~1 s.
